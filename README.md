@@ -79,7 +79,8 @@ HTTP decoding.
 Use Go 1.22 or later. Both examples use only the standard library. Run all
 commands from the repository root.
 
-Start the server in one terminal.
+Start the server in one terminal. It listens on `127.0.0.1:4533` until you
+press Ctrl+C.
 
 ```sh
 go run ./examples/server
@@ -111,10 +112,24 @@ curl -sS 'http://127.0.0.1:4533/rest/getRawLyricsList?v=1.16.1&c=demo&apiKey=dem
 | `43` | An empty list. Requesting `r2` for this song returns error `70`. |
 | `44` | Access denied. Both operations return error `50`. |
 
-The server listens on `127.0.0.1:4533` and uses a fixed local demo key.
-Stop it with Ctrl+C. The examples cover discovery, listing and retrieval.
-A real server supplies its own authentication and library permissions.
-The client's 1 MiB limit and preference for higher priority are local choices.
+### What the examples cover
+
+The [server](examples/server/main.go) and [client](examples/client/main.go)
+share [JSON and XML types](examples/wire/types.go). Both run locally using a
+fixed demo API key.
+
+- **Server.** `getRawLyricsList` and `getRawLyricsFile` operate on a small
+  in-memory catalog. Discovery is public. Both lyrics endpoints check
+  song access on every request using fixed rules. A real deployment needs
+  its own library index, authentication, and permissions.
+- **Client.** The client discovers v1, reads the JSON list, and selects a
+  file by format and optional ID. It checks the response status, media type,
+  byte count, and any supplied digest before writing to stdout. The 1 MiB
+  limit and preference for higher priority are local choices.
+
+The examples omit caching and conditional requests. The client leaves parsing
+and rendering to the player. If v1 is unavailable or no file matches, it
+reports the problem and exits without calling `getLyricsBySongId`.
 
 ## License
 

@@ -17,34 +17,88 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"example.com/rawlyrics/examples/wire"
 )
 
 const maxBytes = 1 << 20 // Local client policy, independent of the protocol.
 
 var client = http.Client{Timeout: 10 * time.Second}
 
-type descriptor struct {
-	ID       string `json:"lyricsId"`
-	Format   string `json:"format"`
-	Size     *int   `json:"size"` // Distinguish a missing size from a zero-byte file.
-	Hash     string `json:"hash"`
-	Priority int    `json:"priority"`
+func main() {
+	song := flag.String("id", "42", "song ID")
+	format := flag.String("format", "ttml", "supported format")
+	edition := flag.String("lyrics-id", "", "select a specific edition of this format")
+	flag.Parse()
+
+	if !supportsRawLyrics() {
+		log.Fatal("rawLyrics v1 unavailable, use the player's existing lyrics path")
+	}
+	result := structured("getRawLyricsList", url.Values{"id": {*song}})
+	if result.List == nil || result.List.Files == nil {
+		log.Fatal("missing lyricsFiles array")
+	}
+	selected := selectFile(result.List.Files, *format, *edition)
+	data := download(*song, selected)
+	fmt.Fprintf(os.Stderr, "Selected %q (%s, %d bytes)\n", selected.ID, selected.Format, len(data))
+	_, err := os.Stdout.Write(data)
+	check(err)
 }
 
-type failure struct {
-	Code int `json:"code" xml:"code,attr"`
+func supportsRawLyrics() bool {
+	discovery := structured("getOpenSubsonicExtensions", url.Values{})
+	for _, ext := range discovery.Extensions {
+		if ext.Name == "rawLyrics" && slices.Contains(ext.Versions, 1) {
+			return true
+		}
+	}
+	return false
 }
 
-type response struct {
-	Status     string   `json:"status" xml:"status,attr"`
-	Error      *failure `json:"error" xml:"error"`
-	Extensions []struct {
-		Name     string `json:"name"`
-		Versions []int  `json:"versions"`
-	} `json:"openSubsonicExtensions"`
-	List struct {
-		Files []descriptor `json:"lyricsFiles"`
-	} `json:"rawLyricsList"`
+// An explicit ID restricts the choice to that edition. Otherwise prefer higher priority.
+func selectFile(files []wire.Descriptor, format, edition string) wire.Descriptor {
+	if len(files) == 0 {
+		log.Fatal("no lyrics files for this song")
+	}
+	var best wire.Descriptor
+	for _, f := range files {
+		if f.ID == "" || f.Format != format || (edition != "" && f.ID != edition) {
+			continue
+		}
+		if f.Size == nil || *f.Size < 0 || *f.Size > maxBytes {
+			continue
+		}
+		if best.ID == "" || f.Priority > best.Priority {
+			best = f
+		}
+	}
+	if best.ID == "" {
+		log.Fatal("no matching edition within the size limit")
+	}
+	return best
+}
+
+func download(song string, entry wire.Descriptor) []byte {
+	resp := request("getRawLyricsFile", url.Values{"id": {song}, "lyricsId": {entry.ID}})
+	defer resp.Body.Close()
+	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	check(err)
+	if media == "text/xml" {
+		var result wire.Response
+		check(xml.NewDecoder(io.LimitReader(resp.Body, maxBytes)).Decode(&result))
+		if result.Status == "failed" && result.Error != nil {
+			log.Fatalf("getRawLyricsFile returned OpenSubsonic error %d", result.Error.Code)
+		}
+	}
+	if resp.StatusCode != http.StatusOK || media != "application/octet-stream" {
+		log.Fatalf("unexpected download response (%s, %s)", resp.Status, media)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(*entry.Size)+1))
+	check(err)
+	if len(data) != *entry.Size || (entry.Hash != "" && fmt.Sprintf("%x", sha256.Sum256(data)) != entry.Hash) {
+		log.Fatal("download differs from the listing, refresh the list")
+	}
+	return data
 }
 
 func request(op string, params url.Values) *http.Response {
@@ -57,21 +111,15 @@ func request(op string, params url.Values) *http.Response {
 	// Encode each value exactly once. A literal '+' is already encoded as %2B.
 	query := strings.ReplaceAll(params.Encode(), "+", "%20")
 	resp, err := client.Get("http://127.0.0.1:4533/rest/" + op + "?" + query)
-	if err != nil {
-		log.Fatal(err)
-	}
+	check(err)
 	return resp
 }
 
-func structured(op string, params url.Values) response {
+func structured(op string, params url.Values) wire.Response {
 	resp := request(op, params)
 	defer resp.Body.Close()
-	var body struct {
-		Result response `json:"subsonic-response"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBytes)).Decode(&body); err != nil {
-		log.Fatal(err)
-	}
+	var body wire.Envelope
+	check(json.NewDecoder(io.LimitReader(resp.Body, maxBytes)).Decode(&body))
 	if body.Result.Error != nil {
 		log.Fatalf("%s returned OpenSubsonic error %d", op, body.Result.Error.Code)
 	}
@@ -81,78 +129,8 @@ func structured(op string, params url.Values) response {
 	return body.Result
 }
 
-func download(song string, entry descriptor) []byte {
-	resp := request("getRawLyricsFile", url.Values{"id": {song}, "lyricsId": {entry.ID}})
-	defer resp.Body.Close()
-	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+func check(err error) {
 	if err != nil {
-		log.Fatal(err)
-	}
-	if media == "text/xml" {
-		var result response
-		if err := xml.NewDecoder(io.LimitReader(resp.Body, maxBytes)).Decode(&result); err != nil {
-			log.Fatal(err)
-		}
-		if result.Status == "failed" && result.Error != nil {
-			log.Fatalf("getRawLyricsFile returned OpenSubsonic error %d", result.Error.Code)
-		}
-	}
-	if resp.StatusCode != http.StatusOK || media != "application/octet-stream" {
-		log.Fatalf("unexpected download response (%s, %s)", resp.Status, media)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, int64(*entry.Size)+1))
-	if err != nil {
-		log.Fatal(err)
-	}
-	if len(data) != *entry.Size || (entry.Hash != "" && fmt.Sprintf("%x", sha256.Sum256(data)) != entry.Hash) {
-		log.Fatal("download differs from the listing, refresh the list")
-	}
-	return data
-}
-
-func main() {
-	song := flag.String("id", "42", "song ID")
-	format := flag.String("format", "ttml", "supported format")
-	edition := flag.String("lyrics-id", "", "select a specific edition of this format")
-	flag.Parse()
-
-	discovery := structured("getOpenSubsonicExtensions", url.Values{})
-	var supported bool
-	for _, ext := range discovery.Extensions {
-		if ext.Name == "rawLyrics" && slices.Contains(ext.Versions, 1) {
-			supported = true
-			break
-		}
-	}
-	if !supported {
-		log.Fatal("rawLyrics v1 unavailable, use the player's existing lyrics path")
-	}
-
-	files := structured("getRawLyricsList", url.Values{"id": {*song}}).List.Files
-	if files == nil {
-		log.Fatal("missing lyricsFiles array")
-	}
-	if len(files) == 0 {
-		log.Fatal("no lyrics files for this song")
-	}
-	var selected *descriptor
-	for _, f := range files {
-		if f.ID == "" || f.Format != *format || f.Size == nil || *f.Size < 0 || *f.Size > maxBytes {
-			continue
-		}
-		if *edition != "" && f.ID != *edition {
-			continue
-		}
-		if selected == nil || f.Priority > selected.Priority {
-			selected = &f
-		}
-	}
-	if selected == nil {
-		log.Fatal("no matching edition within the size limit")
-	}
-	data := download(*song, *selected)
-	fmt.Fprintf(os.Stderr, "Selected %q (%s, %d bytes)\n", selected.ID, selected.Format, len(data))
-	if _, err := os.Stdout.Write(data); err != nil {
 		log.Fatal(err)
 	}
 }
