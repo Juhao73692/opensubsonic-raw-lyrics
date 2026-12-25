@@ -1,0 +1,2 @@
+# Preserve the byte-for-byte transport fixture across checkouts.
+/examples/opaque.ttml -text whitespace=cr-at-eol
